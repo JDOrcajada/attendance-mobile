@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // ---------------------------------------------------------------------------
@@ -71,7 +72,7 @@ class EmployeeInfo {
       );
 }
 
-enum AppView { home, success, manualInput, onsiteService, settings }
+enum AppView { home, success, manualInput, onsiteService, settings, qrScan }
 
 class SuccessInfo {
   final EmployeeInfo employee;
@@ -173,6 +174,11 @@ class _HomePageState extends State<HomePage> {
   // Settings screen
   final _serverUrlCtrl = TextEditingController();
 
+  // QR scan screen
+  final MobileScannerController _scannerCtrl = MobileScannerController();
+  bool _scanProcessing = false;
+  String _qrError = '';
+
   // Clock
   DateTime _now = DateTime.now();
   Timer? _timer;
@@ -193,6 +199,7 @@ class _HomePageState extends State<HomePage> {
     _onsiteIdCtrl.dispose();
     _onsiteSiteCtrl.dispose();
     _serverUrlCtrl.dispose();
+    _scannerCtrl.dispose();
     super.dispose();
   }
 
@@ -202,6 +209,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _goHome() {
+    if (_view == AppView.qrScan) _scannerCtrl.stop();
     setState(() {
       _view = AppView.home;
       _success = null;
@@ -210,6 +218,8 @@ class _HomePageState extends State<HomePage> {
       _onsiteSiteCtrl.clear();
       _manualError = '';
       _onsiteError = '';
+      _scanProcessing = false;
+      _qrError = '';
     });
   }
 
@@ -349,6 +359,7 @@ class _HomePageState extends State<HomePage> {
             AppView.manualInput => _buildManualInput(),
             AppView.onsiteService => _buildOnsiteService(),
             AppView.settings => _buildSettings(),
+            AppView.qrScan => _buildQrScan(),
           },
         ),
       ),
@@ -435,6 +446,22 @@ class _HomePageState extends State<HomePage> {
               style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF32AD32),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // QR Scan
+        ElevatedButton.icon(
+          onPressed: () {
+            setState(() { _view = AppView.qrScan; _qrError = ''; _scanProcessing = false; });
+          },
+          icon: const Icon(Icons.qr_code_scanner, color: Colors.white),
+          label: const Text('SCAN QR CODE',
+              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF1565C0),
             padding: const EdgeInsets.symmetric(vertical: 18),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
@@ -700,6 +727,95 @@ class _HomePageState extends State<HomePage> {
                   style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
         ),
         const SizedBox(height: 12),
+        OutlinedButton(
+          onPressed: _goHome,
+          style: OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          child: const Text('CANCEL',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+        ),
+      ],
+    );
+  }
+
+  // ---- QR Scan screen -----------------------------------------------------
+
+  Future<void> _onQrDetected(BarcodeCapture capture) async {
+    if (_scanProcessing) return;
+    final raw = capture.barcodes.firstOrNull?.rawValue;
+    if (raw == null || raw.isEmpty) return;
+
+    final empId = int.tryParse(raw.trim());
+    if (empId == null) {
+      if (mounted) setState(() => _qrError = 'Invalid QR code.');
+      return;
+    }
+
+    setState(() { _scanProcessing = true; _qrError = ''; });
+
+    final emp = await fetchEmployee(_serverUrl, empId);
+    if (!mounted) return;
+
+    if (emp == null) {
+      setState(() { _scanProcessing = false; _qrError = 'Employee not found.'; });
+      return;
+    }
+
+    var result = await postAttendance(_serverUrl, employeeId: empId, action: 'IN', location: 'OFFICE');
+    if (!mounted) return;
+
+    String finalAction = 'IN';
+    if (!result['ok'] && result['status'] == 409) {
+      result = await postAttendance(_serverUrl, employeeId: empId, action: 'OUT', location: 'OFFICE');
+      finalAction = 'OUT';
+    }
+
+    if (!mounted) return;
+    setState(() => _scanProcessing = false);
+
+    if (result['ok'] == true) {
+      _showSuccess(SuccessInfo(employee: emp, action: finalAction, time: result['time'].toString()));
+    } else {
+      setState(() => _qrError = result['error'] ?? 'Something went wrong.');
+    }
+  }
+
+  Widget _buildQrScan() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 8),
+        Text('Scan QR Code',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+                fontSize: 26, fontWeight: FontWeight.bold, color: Color(0xFF32AD32))),
+        const SizedBox(height: 8),
+        Text('Point your camera at an employee QR code',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 14, color: Colors.grey[600])),
+        const SizedBox(height: 24),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            height: 300,
+            child: _scanProcessing
+                ? const Center(
+                    child: CircularProgressIndicator(color: Color(0xFF32AD32)))
+                : MobileScanner(
+                    controller: _scannerCtrl,
+                    onDetect: _onQrDetected,
+                  ),
+          ),
+        ),
+        if (_qrError.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(_qrError,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.red, fontSize: 13)),
+        ],
+        const SizedBox(height: 24),
         OutlinedButton(
           onPressed: _goHome,
           style: OutlinedButton.styleFrom(
